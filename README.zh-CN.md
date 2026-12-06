@@ -46,7 +46,7 @@
 
 ## 开发与测试
 
-需要 Node.js **22+**，无需安装 npm 依赖。
+需要 Node.js **22+**。生成脚本和 Node 测试无需安装依赖；真实 WebKit 导航测试使用仅开发期的 Playwright，参见[浏览器测试](docs/browser-testing.md)。
 
 ```sh
 npm run build

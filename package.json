@@ -6,6 +6,11 @@
   "scripts": {
     "build": "node scripts/build.mjs && node scripts/build-extension.mjs",
     "check:generated": "node scripts/build.mjs --check",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "playwright test tests/browser --browser=webkit --workers=1 --reporter=line --grep-invert=@risk",
+    "test:browser:risk": "playwright test tests/browser --browser=webkit --workers=1 --reporter=line --grep=@risk"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
   }
 }

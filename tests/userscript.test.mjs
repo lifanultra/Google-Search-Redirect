@@ -520,3 +520,123 @@ test('result unwrapping inherits wrapper fragments without replacing an explicit
         }
     }
 });
+
+test('loop identities preserve distinct non-UTF-8 and malformed query bytes', () => {
+    for (const [first, second] of [
+        ['q=%D6%D0&ie=gbk', 'q=%B9%FA&ie=gbk'],
+        ['q=%FF', 'q=%EF%BF%BD'],
+        ['q=x&%FF=one', 'q=x&%FE=one'],
+        ['q=x&bad=%E0%A4%A', 'q=x&bad=%E0%A4%B'],
+    ]) {
+        const storage = new Map();
+        for (const query of [first, second]) {
+            const href = 'https://google.de/search?' + query;
+            assert.deepEqual(run(href, { storage }).replacements,
+                ['https://www.google.com/search?' + query], query);
+        }
+    }
+});
+
+test('known old 32-bit fingerprint collision no longer suppresses a distinct search', () => {
+    const storage = new Map();
+    for (const q of ['auditxae8g7', 'audit1irx0sy']) {
+        assert.equal(run('https://google.de/search?q=' + q, { storage }).replacements.length, 1, q);
+    }
+});
+
+test('loop identity retains equivalent encodings and duplicate-value ordering', () => {
+    for (const [first, equivalent] of [
+        ['q=a+b&hl=en', 'hl=en&%71=a%20b'],
+        ['q=%E4%B8%AD&x=%2f', 'x=%2F&q=%e4%b8%ad'],
+        ['q=%FF+one', 'q=%ff%20one'],
+    ]) {
+        const storage = new Map();
+        assert.equal(run('https://google.de/search?' + first, { storage }).replacements.length, 1);
+        assert.equal(run('https://google.de/search?' + equivalent, { storage }).replacements.length, 0);
+    }
+    const storage = new Map();
+    for (const q of ['q=one&q=two', 'q=two&q=one']) {
+        assert.equal(run('https://google.de/search?' + q, { storage }).replacements.length, 1);
+    }
+});
+
+test('loop storage keeps bounded wide digests, expires records and discards legacy fingerprints', () => {
+    const key = 'lifanultra.google-search-redirect.v4';
+    const storage = new Map([[key, JSON.stringify([['5a55a4b8', 9999]])]]);
+    for (let i = 0; i < 40; i++) {
+        assert.equal(run('https://google.de/search?q=private-query-' + i, { storage }).replacements.length, 1);
+    }
+    const raw = storage.get(key), records = JSON.parse(raw);
+    assert.equal(records.length, 32);
+    assert.equal(raw.includes('private-query'), false);
+    assert.ok(records.every(([id, time]) => /^[0-9a-f]{16}$/.test(id) && time === 10000));
+    assert.equal(run('https://google.de/search?q=private-query-39', { storage }).replacements.length, 0);
+    assert.equal(run('https://google.de/search?q=private-query-39', { storage, now: 130000 }).replacements.length, 1);
+    assert.equal(JSON.parse(storage.get(key)).length, 1);
+});
+
+test('64-bit bounce digests match an independent BigInt reference across Unicode and carry cases', () => {
+    const mask = (1n << 64n) - 1n;
+    for (const value of ['a', '中😀', 'replacement-\uFFFD', 'x'.repeat(1024), ...Array.from({ length: 40 }, (_, i) => 'carry-' + i)]) {
+        const bytes = Buffer.from(value, 'utf8').toString('latin1');
+        const identity = 'https://www.google.com/search?' + JSON.stringify([['q', bytes]]);
+        let expected = 0xcbf29ce484222325n;
+        for (let i = 0; i < identity.length; i++) {
+            expected = ((expected ^ BigInt(identity.charCodeAt(i))) * 0x100000001b3n) & mask;
+        }
+        const storage = new Map();
+        assert.equal(run('https://google.de/search?q=' + encodeURIComponent(value), { storage }).replacements.length, 1);
+        const [[id]] = JSON.parse([...storage.values()][0]);
+        assert.equal(id, expected.toString(16).padStart(16, '0'), value.slice(0, 40));
+    }
+});
+
+test('byte identity distinguishes percent literals, repeated field order and embedded delimiters', () => {
+    for (const queries of [
+        ['q=x&%FF=one', 'q=x&%25FF=one'],
+        ['q=x&bad=%FF%26a%3Db', 'q=x&bad=%FF&a=b'],
+        ['q=x&tag=one&tag=two', 'q=x&tag=two&tag=one'],
+        ['q=x&tag', 'q=x&tag=undefined'],
+    ]) {
+        const storage = new Map();
+        for (const query of queries) assert.equal(run('https://google.de/search?' + query, { storage }).replacements.length, 1, query);
+    }
+});
+
+test('equivalent raw-byte spellings share identity without losing duplicate-key value order', () => {
+    const storage = new Map();
+    assert.equal(run('https://google.de/search?q=%FFa', { storage }).replacements.length, 1);
+    assert.equal(run('https://google.de/search?q=%FF%61', { storage }).replacements.length, 0);
+    for (const prefix of ['%FF', '%D6%D0']) {
+        const ordered = new Map();
+        for (const query of [
+            `q=x&${prefix}a=one&${prefix}%61=two`,
+            `q=x&${prefix}%61=two&${prefix}a=one`,
+        ]) assert.equal(run('https://google.de/search?' + query, { storage: ordered }).replacements.length, 1, query);
+    }
+});
+
+test('byte identity unifies literal malformed-percent spellings without double decoding', () => {
+    for (const [first, equivalent] of [
+        ['q=%G', 'q=%25G'],
+        ['q=x&%G=one&%25G=two', 'q=x&%25G=one&%G=two'],
+        ['q=x&%=one&%25=two', 'q=x&%25=one&%=two'],
+        ['q=x&%zz=one&%25zz=two', 'q=x&%25zz=one&%zz=two'],
+    ]) {
+        const storage = new Map();
+        assert.equal(run('https://google.de/search?' + first, { storage }).replacements.length, 1);
+        assert.equal(run('https://google.de/search?' + equivalent, { storage }).replacements.length, 0);
+    }
+    const storage = new Map();
+    for (const query of ['q=%2520', 'q=%20x', 'q=%FF%2b', 'q=%FF+']) {
+        assert.equal(run('https://google.de/search?' + query, { storage }).replacements.length, 1, query);
+    }
+    const reordered = new Map();
+    for (const query of [
+        'q=x&%G=one&%25G=two', 'q=x&%25G=two&%G=one',
+        'q=x&%=one&%25=two', 'q=x&%25=two&%=one',
+        'q=x&%zz=one&%25zz=two', 'q=x&%25zz=two&%zz=one',
+    ]) {
+        assert.equal(run('https://google.de/search?' + query, { storage: reordered }).replacements.length, 1, query);
+    }
+});

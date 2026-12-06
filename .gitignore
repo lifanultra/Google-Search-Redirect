@@ -1,3 +1,5 @@
 node_modules/
 .planning/
 tests/browser.generated.html
+test-results/
+playwright-report/

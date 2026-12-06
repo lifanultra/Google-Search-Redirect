@@ -1,0 +1,209 @@
+import { readFileSync } from 'node:fs';
+import { test, expect } from '@playwright/test';
+
+const template = readFileSync(new URL('../../src/redirect.js', import.meta.url), 'utf8');
+const suffixes = JSON.parse(readFileSync(new URL('../../config/google-domains.json', import.meta.url), 'utf8'));
+if (!template.includes('/* GOOGLE_SUFFIXES */')) throw Error('Missing domain inventory placeholder');
+const runtime = template.replace('/* GOOGLE_SUFFIXES */', JSON.stringify(suffixes));
+const origin = 'https://www.google.com';
+const regional = 'https://www.google.de';
+const state = { google: { retained: true }, index: 17 };
+
+// One init script guarantees probe/state setup precedes the unmodified runtime.
+// Native window/location/history are never replaced, wrapped or mocked.
+async function harness(page, { body = '', script = '', seedState = false } = {}) {
+    const requests = [];
+    await page.route('**/*', async route => {
+        const request = route.request();
+        if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) {
+            await route.abort();
+            return;
+        }
+        requests.push({ url: request.url(), method: request.method(), body: request.postData() });
+        await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta charset="utf-8"><title>Navigation fixture</title>
+                <script>${script}</script></head><body>${body}</body></html>`,
+        });
+    });
+    await page.addInitScript({ content: `
+        window.__navigationProbe = {
+            id: crypto.randomUUID(), readyState: document.readyState, historyLength: history.length,
+            hashes: [], clicks: []
+        };
+        ${seedState ? `history.replaceState(${JSON.stringify(state)}, '', location.href);` : ''}
+        window.addEventListener('hashchange', event => {
+            window.__navigationProbe.hashes.push(event.newURL);
+        });
+        ${runtime}
+    ` });
+    return requests;
+}
+
+// Playwright creates an isolated context per test. Wrong browser selection must fail.
+test.beforeEach(async ({ page, browserName }) => {
+    expect(browserName).toBe('webkit');
+    page.__runtimeErrors = [];
+    page.on('pageerror', error => page.__runtimeErrors.push(error.message));
+});
+test.afterEach(async ({ page }) => {
+    expect(page.__runtimeErrors).toEqual([]);
+});
+
+test('same-origin cleanup retains real history.state without a reload', async ({ page }) => {
+    const requests = await harness(page, { seedState: true });
+    const input = `${origin}/search?q=C%2B%2B%20%E4%B8%AD%E6%96%87&q=a+b&x=%2f&utm_source=a&client=safari#top`;
+    const clean = `${origin}/search?q=C%2B%2B%20%E4%B8%AD%E6%96%87&q=a+b&x=%2f#top`;
+    await page.goto(input);
+    await expect(page).toHaveURL(clean);
+    const before = await page.evaluate(() => ({
+        id: window.__navigationProbe.id,
+        length: history.length,
+        state: history.state,
+        readyState: window.__navigationProbe.readyState,
+    }));
+    expect(before.state).toEqual(state);
+    expect(before.length).toBe(await page.evaluate(() => window.__navigationProbe.historyLength));
+    expect(before.readyState).toBe('loading');
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await page.evaluate(() => ({ id: window.__navigationProbe.id, length: history.length, state: history.state })))
+        .toEqual({ id: before.id, length: before.length, state });
+    expect(requests).toEqual([{ url: input.split('#')[0], method: 'GET', body: null }]);
+});
+
+test('regional document replaces once with the main site, not an extra history entry', async ({ page }) => {
+    const requests = await harness(page);
+    const previous = `${origin}/before`;
+    const input = `${regional}/search?q=region%20test&tbm=isch&utm_source=a&client=safari#results`;
+    const target = `${origin}/search?q=region%20test&tbm=isch#results`;
+    await page.goto(previous);
+    await Promise.all([
+        page.waitForURL(target),
+        page.evaluate(url => location.assign(url), input),
+    ]);
+    expect(requests.map(request => request.url)).toEqual([
+        previous, input.split('#')[0], target.split('#')[0],
+    ]);
+    await page.goBack();
+    await expect(page).toHaveURL(previous);
+    await page.goForward();
+    await expect(page).toHaveURL(target);
+    // The regional entry is absent on traversal; this does not assert BFCache use.
+    expect(requests.filter(request => request.url === input.split('#')[0])).toHaveLength(1);
+});
+
+test('document-start link repair still permits native back and forward', async ({ page }) => {
+    const start = `${origin}/search?q=first`;
+    const target = `${origin}/search?q=second&hl=de`;
+    const requests = await harness(page, {
+        body: `<a id="next" href="${regional}/search?q=second&amp;hl=de&amp;utm_source=link">Next</a>`,
+        // An author capture listener parsed later must see the early repair.
+        script: `document.addEventListener('click', event => {
+            const link = event.target.closest('a');
+            if (link) sessionStorage.setItem('author-click', JSON.stringify({
+                href: link.href, prevented: event.defaultPrevented
+            }));
+        }, true);`,
+    });
+    await page.goto(start);
+    await Promise.all([page.waitForURL(target), page.locator('#next').click()]);
+    expect(JSON.parse(await page.evaluate(() => sessionStorage.getItem('author-click'))))
+        .toEqual({ href: target, prevented: false });
+    expect(requests.map(request => request.url)).toEqual([start, target]);
+    await page.goBack();
+    await expect(page).toHaveURL(start);
+    await page.goForward();
+    await expect(page).toHaveURL(target);
+});
+
+for (const path of ['/', '/search?q=fragment']) {
+    test(`fragment-only link activates natively without a document request (${path})`, async ({ page }) => {
+        const requests = await harness(page, {
+            body: '<a id="jump" href="#footer">Jump</a><div style="height:2200px"></div><h2 id="footer">Footer</h2>',
+            script: `document.addEventListener('click', event => {
+                if (event.target.id === 'jump') window.__navigationProbe.clicks.push({
+                    raw: event.target.getAttribute('href'), prevented: event.defaultPrevented
+                });
+            });`,
+        });
+        await page.goto(origin + path);
+        const before = await page.evaluate(() => ({ id: window.__navigationProbe.id, length: history.length }));
+        await page.locator('#jump').click();
+        await expect.poll(() => page.evaluate(() => window.__navigationProbe.hashes.length)).toBe(1);
+        expect(await page.evaluate(() => window.__navigationProbe.hashes[0])).toBe(origin + path + '#footer');
+        expect(await page.evaluate(() => window.__navigationProbe.clicks)).toEqual([{ raw: '#footer', prevented: false }]);
+        await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(1000);
+        expect(await page.locator('#jump').getAttribute('href')).toBe('#footer');
+        expect(await page.evaluate(() => ({ id: window.__navigationProbe.id, length: history.length })))
+            .toEqual({ id: before.id, length: before.length + 1 });
+        expect(requests).toHaveLength(1);
+        // Homepage lifecycle cleanup may remove the visible hash AFTER native scrolling.
+    });
+}
+
+test('native GET submit sends the cleaned payload, duplicates and submitter to the original action', async ({ page }) => {
+    const requests = await harness(page, {
+        body: `<form id="search" method="get" action="${regional}/search?discard=action-query">
+            <input name="q" value="中文 + &amp; C++">
+            <input name="q" value="second"><input name="hl" value="zh-CN">
+            <input name="tbs" value="qdr:w"><input name="utm_source" value="fixture">
+            <input name="client" value="safari"><input name="sourceid" value="test">
+            <input name="rls" value="test"><input disabled name="disabled" value="no">
+            <button id="submit" name="btnK" value="Search" type="submit">Search</button>
+        </form>`,
+        script: `document.addEventListener('submit', event => {
+            const form = event.target;
+            const inspection = new FormData(form);
+            sessionStorage.setItem('submit-inspection', JSON.stringify({
+                action: form.action, method: form.method,
+                tracking: inspection.get('utm_source'),
+                controlValue: form.elements.utm_source.value,
+                controlDisabled: form.elements.utm_source.disabled
+            }));
+        });`,
+    });
+    await page.goto(`${origin}/search?q=form`);
+    await Promise.all([
+        page.waitForURL(url => url.origin === origin && url.searchParams.get('q') === '中文 + & C++'),
+        page.locator('#submit').click(),
+    ]);
+    expect(requests).toHaveLength(3); // initial, native regional GET, canonical replace
+    const submitted = requests[1];
+    const url = new URL(submitted.url);
+    expect(submitted.method).toBe('GET');
+    expect(submitted.body).toBeNull();
+    expect(url.origin + url.pathname).toBe(`${regional}/search`);
+    expect([...url.searchParams]).toEqual([
+        ['q', '中文 + & C++'], ['q', 'second'], ['hl', 'zh-CN'], ['tbs', 'qdr:w'], ['btnK', 'Search'],
+    ]);
+    expect(new URL(requests[2].url).search).toBe(url.search);
+    expect(JSON.parse(await page.evaluate(() => sessionStorage.getItem('submit-inspection')))).toEqual({
+        action: `${regional}/search?discard=action-query`, method: 'get',
+        tracking: 'fixture', controlValue: 'fixture', controlDisabled: false,
+    });
+});
+
+// Opt-in evidence of a limitation, NOT a skipped or expected-failure correctness test.
+// A later author listener can beat our capture-time href repair before native activation.
+test('@risk later page click handler can overwrite the repaired href', async ({ page }) => {
+    const early = `${origin}/search?q=early`;
+    const late = `${regional}/search?q=late&utm_source=page`;
+    const requests = await harness(page, {
+        body: `<a id="race" href="${regional}/search?q=early&amp;utm_source=link">Race</a>`,
+        script: `document.addEventListener('click', event => {
+            const link = event.target.closest('a');
+            if (!link) return;
+            sessionStorage.setItem('race-early', link.href);
+            link.href = ${JSON.stringify(late)};
+        });`,
+    });
+    await page.goto(`${origin}/search?q=race`);
+    await Promise.all([
+        page.waitForURL(`${origin}/search?q=late`),
+        page.locator('#race').click(),
+    ]);
+    expect(await page.evaluate(() => sessionStorage.getItem('race-early'))).toBe(early);
+    expect(requests[1].url).toBe(late); // the unclean regional request really happened
+    expect(requests[2].url).toBe(`${origin}/search?q=late`);
+});

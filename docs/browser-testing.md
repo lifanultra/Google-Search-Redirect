@@ -1,0 +1,74 @@
+# Real WebKit navigation tests
+
+## Run
+
+Node 22+; the production script still has **zero runtime dependencies**. The existing
+`npm test` / `node --test tests/*.test.mjs` needs neither npm installation nor network.
+Browser tests live under `tests/browser/` so that glob cannot accidentally collect them.
+
+On supported Linux/macOS hosts:
+
+```sh
+npm ci
+npx --no-install playwright install --with-deps webkit
+npm run test:browser -- --list  # discovery only; does not launch WebKit
+npm run test:browser           # six real-navigation regression tests
+npm run test:browser:risk      # separate, opt-in href-race evidence
+```
+
+`@playwright/test` and its engine packages are locked to 1.65.2 in the lockfile;
+there is no custom runner, server, or Playwright configuration. CI runs the six
+regression cases in an independent `webkit` job on Ubuntu, without retries or
+expected-failure/skip annotations. Browser download/launch/test failures fail the job.
+The existing Node/build job stays independent and does not install dependencies.
+
+## What is real, and what is a fixture?
+
+One shared helper fulfills main-frame navigation requests with small HTML fixtures
+and aborts every other request. No request is forwarded to Google. It installs
+`src/redirect.js` with the inventory from `config/google-domains.json` via a single
+`page.addInitScript`, before author scripts. Only the domain placeholder is expanded;
+settings, location, History APIs, form serialization and native activation are not mocked.
+A real `history.replaceState` seeds the state-preservation case before the runtime runs.
+These tests exercise source behavior, not userscript metadata/manager injection policies.
+
+The regression set checks:
+
+- Same-origin raw URL cleanup preserves real `history.state`, document identity and
+  history length, with exactly one document request and no reload.
+- A regional document causes one canonical navigation; back/forward proves the
+  regional entry was replaced rather than retained.
+- Capture-time link cleanup precedes a later author listener, while native navigation,
+  back and forward remain functional.
+- Pure-fragment links on homepage and search trigger native hashchange, scroll and
+  a history entry, without another document request. Homepage address cleanup may
+  subsequently remove the visible hash; the test does not mistake that for a reload.
+- A real button activation submits GET: the intercepted request preserves duplicate
+  `q`, Unicode, functional filters and submitter; tracking/client fields are absent.
+  An author `new FormData(form)` inspection during submit remains unfiltered and
+  controls remain enabled/unmodified. The first request uses the original regional
+  action, followed by document-level canonicalization. This does **not** claim that
+  the userscript reroutes form action before the first request.
+
+`@risk` intentionally verifies the current limitation: a later page click listener can
+rewrite a repaired href before native activation, sending an unclean regional request.
+It is excluded from the required suite by an explicit grep, not silently skipped or
+marked expected-to-fail. Run it separately; if the product fixes this limitation,
+change this evidence test instead of treating its failure as a product regression.
+
+## Limits and local verification
+
+Discovery and syntax checks do not mean browser execution passed. iSH/Alpine on iOS
+cannot reliably run the bundled desktop WebKit. Its shared workspace can also reject
+npm bin symlinks (`EPERM`); for discovery there only:
+
+```sh
+npm ci --ignore-scripts --bin-links=false
+node --check tests/browser/browser-navigation.spec.mjs
+node node_modules/@playwright/test/cli.js test tests/browser --browser=webkit --grep-invert=@risk --list
+```
+
+Actual Playwright execution must be confirmed by a supported host or the PR CI job.
+These tests do not assert BFCache hits/persistence, Google server behavior, DNS/TLS or
+network latency. Desktop Playwright WebKit is not iOS Safari, wBlock, or a guarantee of
+userscript document-start timing in those environments; device verification is separate.
