@@ -578,7 +578,8 @@ test('loop storage keeps bounded wide digests, expires records and discards lega
 test('64-bit bounce digests match an independent BigInt reference across Unicode and carry cases', () => {
     const mask = (1n << 64n) - 1n;
     for (const value of ['a', '中😀', 'replacement-\uFFFD', 'x'.repeat(1024), ...Array.from({ length: 40 }, (_, i) => 'carry-' + i)]) {
-        const identity = 'https://www.google.com/search?' + JSON.stringify([[['decoded', 'q'], ['decoded', value]]]);
+        const bytes = Buffer.from(value, 'utf8').toString('latin1');
+        const identity = 'https://www.google.com/search?' + JSON.stringify([['q', bytes]]);
         let expected = 0xcbf29ce484222325n;
         for (let i = 0; i < identity.length; i++) {
             expected = ((expected ^ BigInt(identity.charCodeAt(i))) * 0x100000001b3n) & mask;
@@ -590,7 +591,7 @@ test('64-bit bounce digests match an independent BigInt reference across Unicode
     }
 });
 
-test('lossless identity distinguishes raw markers, repeated field order and embedded delimiters', () => {
+test('byte identity distinguishes percent literals, repeated field order and embedded delimiters', () => {
     for (const queries of [
         ['q=x&%FF=one', 'q=x&%25FF=one'],
         ['q=x&bad=%FF%26a%3Db', 'q=x&bad=%FF&a=b'],
@@ -612,5 +613,30 @@ test('equivalent raw-byte spellings share identity without losing duplicate-key 
             `q=x&${prefix}a=one&${prefix}%61=two`,
             `q=x&${prefix}%61=two&${prefix}a=one`,
         ]) assert.equal(run('https://google.de/search?' + query, { storage: ordered }).replacements.length, 1, query);
+    }
+});
+
+test('byte identity unifies literal malformed-percent spellings without double decoding', () => {
+    for (const [first, equivalent] of [
+        ['q=%G', 'q=%25G'],
+        ['q=x&%G=one&%25G=two', 'q=x&%25G=one&%G=two'],
+        ['q=x&%=one&%25=two', 'q=x&%25=one&%=two'],
+        ['q=x&%zz=one&%25zz=two', 'q=x&%25zz=one&%zz=two'],
+    ]) {
+        const storage = new Map();
+        assert.equal(run('https://google.de/search?' + first, { storage }).replacements.length, 1);
+        assert.equal(run('https://google.de/search?' + equivalent, { storage }).replacements.length, 0);
+    }
+    const storage = new Map();
+    for (const query of ['q=%2520', 'q=%20x', 'q=%FF%2b', 'q=%FF+']) {
+        assert.equal(run('https://google.de/search?' + query, { storage }).replacements.length, 1, query);
+    }
+    const reordered = new Map();
+    for (const query of [
+        'q=x&%G=one&%25G=two', 'q=x&%25G=two&%G=one',
+        'q=x&%=one&%25=two', 'q=x&%25=two&%=one',
+        'q=x&%zz=one&%25zz=two', 'q=x&%25zz=two&%zz=one',
+    ]) {
+        assert.equal(run('https://google.de/search?' + query, { storage: reordered }).replacements.length, 1, query);
     }
 });

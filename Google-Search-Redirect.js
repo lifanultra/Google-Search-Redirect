@@ -606,31 +606,23 @@
         }
         return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
     }
-    function identityPart(raw) {
-        try { return ['decoded', decodeURIComponent(raw.replace(/\+/g, ' '))]; }
-        catch {
-            // Decode bytes, not UTF-8: %FFa and %FF%61 are the same raw key.
-            // The tag keeps these bytes distinct from valid Unicode characters.
-            return ['raw', raw.replace(/\+/g, ' ').replace(/%([0-9a-f]{2})/gi,
-                (_, hex) => String.fromCharCode(parseInt(hex, 16)))];
-        }
+    // URL.search already escapes non-ASCII characters. Decode percent bytes once,
+    // without interpreting UTF-8 or replacing malformed input with U+FFFD.
+    function queryBytes(raw) {
+        return raw.replace(/\+/g, ' ').replace(/%([0-9a-f]{2})/gi,
+            (_, hex) => String.fromCharCode(parseInt(hex, 16)));
     }
     function searchIdentity(search) {
         const pairs = [];
         for (const part of search.slice(1).split('&')) {
             if (!part) continue;
             const equal = part.indexOf('=');
-            const key = identityPart(equal < 0 ? part : part.slice(0, equal));
-            if (key[0] === 'decoded' && (/^utm_/i.test(key[1]) || BOUNCE_KEYS.has(key[1]))) continue;
-            pairs.push([key, identityPart(equal < 0 ? '' : part.slice(equal + 1))]);
+            const key = queryBytes(equal < 0 ? part : part.slice(0, equal));
+            if (/^utm_/i.test(key) || BOUNCE_KEYS.has(key)) continue;
+            pairs.push([key, queryBytes(equal < 0 ? '' : part.slice(equal + 1))]);
         }
         // Stable key sort: ignore field order but preserve duplicate-key value order.
-        pairs.sort((a, b) => {
-            for (let i = 0; i < 2; i++) {
-                if (a[0][i] !== b[0][i]) return a[0][i] < b[0][i] ? -1 : 1;
-            }
-            return 0;
-        });
+        pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
         return JSON.stringify(pairs);
     }
     function mayRedirect(target) {
