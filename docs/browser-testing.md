@@ -16,7 +16,7 @@ npm run test:browser           # six real-navigation regression tests
 npm run test:browser:risk      # separate, opt-in href-race evidence
 ```
 
-`@playwright/test` and its engine packages are locked to 1.58.2 in the lockfile;
+`@playwright/test` and its engine packages are locked to 1.65.2 in the lockfile;
 there is no custom runner, server, or Playwright configuration. CI runs the six
 regression cases in an independent `webkit` job on Ubuntu, without retries or
 expected-failure/skip annotations. Browser download/launch/test failures fail the job.

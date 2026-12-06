@@ -11,6 +11,6 @@
     "test:browser:risk": "playwright test tests/browser --browser=webkit --workers=1 --reporter=line --grep=@risk"
   },
   "devDependencies": {
-    "@playwright/test": "1.58.2"
+    "@playwright/test": "1.65.2"
   }
 }
