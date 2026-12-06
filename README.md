@@ -46,7 +46,7 @@ Userscripts cannot correct a hostname before Safari's first request or run on DN
 
 ## Development and tests
 
-Node.js **22+** is required; no npm dependencies are needed.
+Node.js **22+** is required. Script generation and Node tests need no installed dependencies. Real WebKit navigation tests use development-only Playwright; see [browser testing](docs/browser-testing.md).
 
 ```sh
 npm run build

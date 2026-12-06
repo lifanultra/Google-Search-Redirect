@@ -2,7 +2,7 @@
 // @name         Google Search Redirect
 // @name:zh-CN   Google 搜索域名重定向
 // @namespace    https://github.com/lifanultra
-// @version      2026.11.27.1306
+// @version      2026.12.06.2249
 // @description  Direct Google search navigation with safe optional parameter cleanup and no cleanup reloads.
 // @description:zh-CN Google 搜索域名直达、可选参数清理；清理地址不刷新，保留搜索功能。
 // @author       LIFANULTRA
@@ -443,6 +443,10 @@
             (allowTypo && SETTINGS.fixLinkTypos && match[1] === 'con'));
     }
 
+    function hasSearchTerm(params) {
+        return params.getAll('q').some(q => typeof q === 'string' && q.trim());
+    }
+
     function eligible(input, base, allowTypo = false, allowEmptySearch = false) {
         let url;
         try { url = new URL(input, base); } catch { return null; }
@@ -454,13 +458,13 @@
         // URL alone cannot reveal an original POST body. Only explicit query searches
         // are eligible for automatic /search normalization; native POST forms are skipped.
         if ((url.pathname === '/search' || url.pathname === '/search/') &&
-            !allowEmptySearch && !url.searchParams.getAll('q').some(q => q.trim())) return null;
+            !allowEmptySearch && !hasSearchTerm(url.searchParams)) return null;
         return url;
     }
 
     function isHomepage(url) {
         return ['/', '/webhp', '/webhp/'].includes(url.pathname) &&
-            !url.searchParams.getAll('q').some(q => q.trim());
+            !hasSearchTerm(url.searchParams);
     }
 
     function destination(url) {
@@ -537,11 +541,13 @@
     function attr(element, name) {
         return element.getAttribute(name) || '';
     }
-    function isGetSelf(form) {
+    function submissionURL(form, button) {
         const method = attr(form, 'method').toLowerCase();
         const base = document.querySelector('base[target]');
         const target = (attr(form, 'target') || (base && attr(base, 'target')) || '').toLowerCase();
-        return (!method || method === 'get') && (!target || target === '_self');
+        if ((method && method !== 'get') || (target && target !== '_self') ||
+            (button && ['formaction', 'formmethod', 'formtarget'].some(key => button.hasAttribute(key)))) return null;
+        return eligible(attr(form, 'action') || window.location.href, document.baseURI, true, true);
     }
     function hasQuery(form) {
         return Array.from(form.elements).some(control => {
@@ -557,13 +563,12 @@
         const form = event.target;
         if (!form || form.tagName !== 'FORM') return;
         pendingForms.delete(form);
-        if (event.defaultPrevented || !isGetSelf(form) || !hasQuery(form)) return;
+        if (event.defaultPrevented) return;
         const button = event.submitter;
-        if (button && ['formaction', 'formmethod', 'formtarget'].some(key => button.hasAttribute(key))) return;
         // Capture intent only. Later page handlers may cancel or change method,
-        // target or submitter; do not permanently mutate action during dispatch.
-        const url = eligible(attr(form, 'action') || window.location.href, document.baseURI, true, true);
-        if (url) pendingForms.set(form, { event, button });
+        // target or submitter; revalidate the same policy when formdata arrives.
+        const url = submissionURL(form, button);
+        if (url && hasQuery(form)) pendingForms.set(form, { event, button });
     }
     function onFormData(event) {
         const form = event.target;
@@ -573,13 +578,9 @@
         // proof of final native submission. Preserve pending intent until dispatch ends.
         if (pending.event.eventPhase !== 0) return;
         pendingForms.delete(form);
-        if (pending.event.defaultPrevented || !isGetSelf(form)) return;
-        const button = pending.button;
-        if (button && ['formaction', 'formmethod', 'formtarget'].some(key => button.hasAttribute(key))) return;
-        const url = eligible(attr(form, 'action') || window.location.href, document.baseURI, true, true);
-        if (!url) return;
+        if (pending.event.defaultPrevented || !submissionURL(form, pending.button)) return;
         const data = event.formData;
-        if (!data || !data.getAll('q').some(q => typeof q === 'string' && q.trim())) return;
+        if (!data || !hasSearchTerm(data)) return;
         // Do not rewrite form action here: WebKit may already have captured it.
         // Rewriting earlier can affect a later POST/cancelled submission. Request-
         // layer rules, not a userscript resubmission, handle pre-request form routing.
@@ -592,21 +593,51 @@
     document.addEventListener('submit', onSubmit, true);
     document.addEventListener('formdata', onFormData, true);
 
+    // 64-bit FNV-1a over UTF-16 code units, using exact 32-bit halves.
+    // A compact bounce key, not encryption or a promise of collision-free identity.
     function fingerprint(value) {
-        let hash = 2166136261;
-        for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
-        return (hash >>> 0).toString(16);
+        let hi = 0xcbf29ce4, lo = 0x84222325;
+        for (let i = 0; i < value.length; i++) {
+            lo = (lo ^ value.charCodeAt(i)) >>> 0;
+            const product = lo * 0x1b3;
+            hi = (Math.imul(hi, 0x1b3) + Math.imul(lo, 0x100) +
+                Math.floor(product / 0x100000000)) >>> 0;
+            lo = product >>> 0;
+        }
+        return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
+    }
+    function identityPart(raw) {
+        try { return ['decoded', decodeURIComponent(raw.replace(/\+/g, ' '))]; }
+        catch {
+            // Decode bytes, not UTF-8: %FFa and %FF%61 are the same raw key.
+            // The tag keeps these bytes distinct from valid Unicode characters.
+            return ['raw', raw.replace(/\+/g, ' ').replace(/%([0-9a-f]{2})/gi,
+                (_, hex) => String.fromCharCode(parseInt(hex, 16)))];
+        }
+    }
+    function searchIdentity(search) {
+        const pairs = [];
+        for (const part of search.slice(1).split('&')) {
+            if (!part) continue;
+            const equal = part.indexOf('=');
+            const key = identityPart(equal < 0 ? part : part.slice(0, equal));
+            if (key[0] === 'decoded' && (/^utm_/i.test(key[1]) || BOUNCE_KEYS.has(key[1]))) continue;
+            pairs.push([key, identityPart(equal < 0 ? '' : part.slice(equal + 1))]);
+        }
+        // Stable key sort: ignore field order but preserve duplicate-key value order.
+        pairs.sort((a, b) => {
+            for (let i = 0; i < 2; i++) {
+                if (a[0][i] !== b[0][i]) return a[0][i] < b[0][i] ? -1 : 1;
+            }
+            return 0;
+        });
+        return JSON.stringify(pairs);
     }
     function mayRedirect(target) {
         try {
             const now = Date.now();
-            // Identity only: normalize encoding/key order, preserving duplicate-key
-            // order and functional filters. Actual outgoing query/fragment stays raw.
-            const pairs = Array.from(target.searchParams).filter(([key]) =>
-                !/^utm_/i.test(key) && !BOUNCE_KEYS.has(key));
-            pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-            const identity = new URLSearchParams(pairs).toString();
-            const id = fingerprint(target.origin + target.pathname + '?' + identity);
+            // Identity only: outgoing query/fragment bytes are never reserialized.
+            const id = fingerprint(target.origin + target.pathname + '?' + searchIdentity(target.search));
             const store = window.sessionStorage;
             const raw = store.getItem(KEY);
             let records = [];
@@ -614,7 +645,8 @@
                 try {
                     const parsed = JSON.parse(raw);
                     if (Array.isArray(parsed)) records = parsed.filter(entry =>
-                        Array.isArray(entry) && /^[0-9a-f]{1,8}$/.test(entry[0]) &&
+                        // Legacy 32-bit keys cannot safely identify the new records.
+                        Array.isArray(entry) && /^[0-9a-f]{16}$/.test(entry[0]) &&
                         Number.isFinite(entry[1]) && entry[1] <= now && now - entry[1] < COOLDOWN_MS
                     ).slice(-MAX_RECORDS);
                 } catch { /* Discard corrupt local state. */ }
