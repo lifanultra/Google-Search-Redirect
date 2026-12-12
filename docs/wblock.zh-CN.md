@@ -20,6 +20,8 @@
 3. 重新加载页面或新开标签，不要只返回原来的缓存标签。先试 `https://www.google.com/?authuser=1`：应无刷新变为 `https://www.google.com/`，再试地区站首页。末尾 `/` 是根地址的标准写法，不是参数。
 4. 如果仅地区站没有跳转，可能是历史/循环保护或会话存储限制正在保护导航。不要通过重复安装或关闭安全保护来强制连续跳转。
 
+新版会在页面调用 `history.pushState` / `replaceState` 后再次检查纯首页，防止页面在初始清理后把 `authuser` 等参数写回。要观察页面自身的调用，脚本须在页面世界执行；若所用版本提供执行世界设置，请勿强制改为隔离世界。页面缓存原方法、覆盖包装或初始路径被排除时仍可能绕过检查。脚本不能补救未注入；更新后仍残留时，请区分“始终没有清掉”与“清掉后又出现”，并提供已安装版本与完整地址。
+
 ## 范围与验证
 
 所检查的 [wBlock 元数据解析器](https://github.com/0xCUB3/wBlock/blob/9aef8131b26e8b99ce470a9b999155b53946a1f8/wBlockCoreService/UserScript.swift) 读取 `@match`、`@run-at`、`@grant` 和 `@noframes`；其匹配代码支持本脚本的精确主机 HTTP/HTTPS 模式。所检查的 [iOS 注入器](https://github.com/0xCUB3/wBlock/blob/9aef8131b26e8b99ce470a9b999155b53946a1f8/wBlock%20Scripts%20(iOS)/Resources/userscript-injector.js) 处理 `document-start`、`none` 和框架排除。实际注入时机与页面世界行为仍受 Safari、CSP 和已安装 wBlock 版本影响；`document-start` 不保证早于首次请求或每个页面脚本执行。

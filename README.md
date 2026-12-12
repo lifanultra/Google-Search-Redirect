@@ -7,7 +7,7 @@ A lightweight userscript for streamlined Google search navigation.
 ## Features
 
 - Normalizes eligible Google search pages and cleans selected query parameters without reloading results solely for cleanup.
-- Homepages (`/` or `/webhp`, without a non-empty `q`) become `https://www.google.com/` with **all** query parameters and fragments removed, including `authuser` and `client`. Canonical homepage cleanup also runs on page/history restoration without reloading.
+- Homepages (`/` or `/webhp`, without a non-empty `q`) become `https://www.google.com/` with **all** query parameters and fragments removed, including `authuser` and `client`. Canonical homepage cleanup also runs on page/history restoration and after page calls to `pushState` / `replaceState`, without reloading.
 - Updates search links on demand and locally unwraps known Google result redirects, up to three layers.
 - Preserves search settings, remaining query encoding, duplicate parameters, and fragments. Eligible GET forms are cleaned through native `formdata`.
 - Provides per-tab, per-origin loop protection; does not download domain lists or upload search terms.
@@ -32,7 +32,9 @@ Edit `SETTINGS` near the top of the installed script:
 | `fixLinkTypos` | `true` | Correct exact `google.con` and `www.google.con` hosts in observed search links |
 | `directResultLinks` | `true` | Locally unwrap known Google result links |
 
-Updates may overwrite local settings. Parameter cleanup does not guarantee faster searches.
+Updates may overwrite local settings. Parameter cleanup does not guarantee faster searches. Removing `authuser` from the homepage removes that URL's explicit account selection; it does not sign out or change cookies. Search results retain account and other functional parameters.
+
+With `cleanAddressBar` enabled, eligible documents install thin wrappers around `history.pushState` / `replaceState`: the original method runs first, then only a plain canonical homepage is cleaned, without polling, reloading, or adding another history entry. Observing page calls requires page-world injection. Cached originals, later replacement of the wrappers, read-only methods, and documents initially rejected by the path gate can bypass subsequent same-document cleanup. Disabling the setting leaves these methods unwrapped.
 
 ## Releases
 

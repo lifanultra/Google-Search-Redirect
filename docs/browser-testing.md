@@ -12,12 +12,12 @@ On supported Linux/macOS hosts:
 npm ci
 npx --no-install playwright install --with-deps webkit
 npm run test:browser -- --list  # discovery only; does not launch WebKit
-npm run test:browser           # six real-navigation regression tests
+npm run test:browser           # required real-navigation regression suite
 npm run test:browser:risk      # separate, opt-in href-race evidence
 ```
 
 `@playwright/test` and its engine packages are locked to 1.65.2 in the lockfile;
-there is no custom runner, server, or Playwright configuration. CI runs the six
+there is no custom runner, server, or Playwright configuration. CI runs the required
 regression cases in an independent `webkit` job on Ubuntu, without retries or
 expected-failure/skip annotations. Browser download/launch/test failures fail the job.
 The existing Node/build job stays independent and does not install dependencies.
@@ -28,14 +28,39 @@ One shared helper fulfills main-frame navigation requests with small HTML fixtur
 and aborts every other request. No request is forwarded to Google. It installs
 `src/redirect.js` with the inventory from `config/google-domains.json` via a single
 `page.addInitScript`, before author scripts. Only the domain placeholder is expanded;
-settings, location, History APIs, form serialization and native activation are not mocked.
-A real `history.replaceState` seeds the state-preservation case before the runtime runs.
+settings, location, History APIs, form serialization and native activation are not mocked
+or replaced by the fixture. The runtime itself now thinly wraps native `pushState` and
+`replaceState`: the author call reaches the native method first with its receiver and
+arguments, and only a successful canonical HTTPS `www.google.com` homepage write is
+cleaned with the captured native `replaceState` (no recursive wrapper call). This is
+not a mock History implementation. Before installing the runtime, the fixture saves
+native method references for exception comparisons and seeding the dirty homepage
+used by failure-path assertions; a real `history.replaceState` seeds state-preservation
+cases. Post-load author writes are made by `page.evaluate`
+after `page.goto` has loaded, without dispatching synthetic lifecycle or History events.
 These tests exercise source behavior, not userscript metadata/manager injection policies.
 
 The regression set checks:
 
 - Same-origin raw URL cleanup preserves real `history.state`, document identity and
   history length, with exactly one document request and no reload.
+- An initial canonical `https://www.google.com/?authuser=1&client=safari&...#...`
+  becomes the plain homepage while retaining state and history length.
+- After load, real author `pushState` and `replaceState` calls targeting `/`, `/webhp`
+  or `/webhp/` with no nonblank `q` remove **all** parameters and the hash, including
+  `authuser`, locale and unknown parameters. Immediate assertions before yielding
+  catch the no-event writeback regression; two animation frames also check stability.
+  State, document identity and the native undefined return survive; push adds exactly
+  one entry, replace adds none, and neither emits `popstate`/`hashchange` nor makes
+  another request (all request events, not just document requests, are checked).
+- Those History wrappers leave search URLs, root/webhp nonblank `q` (including a
+  later duplicate `q`), maps/service URLs, and homepage writes on regional or
+  bare-apex Google origins byte-for-byte intact. This checks the post-write wrapper's
+  scope, not the separate initial-document or link-cleaning rules.
+- Wrong receivers, missing arguments, cross-origin URLs and uncloneable state throw
+  the same native error types as saved, unmocked methods. A URL coercion error keeps
+  object identity. Failed calls do not change the URL, state, history length or document,
+  and do not trigger cleanup or requests.
 - A regional document causes one canonical navigation; back/forward proves the
   regional entry was replaced rather than retained.
 - Capture-time link cleanup precedes a later author listener, while native navigation,
