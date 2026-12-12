@@ -19,6 +19,7 @@ export function run(href, options = {}) {
     const listeners = new Map();
     const replacements = [];
     const historyChanges = [];
+    const historyPushes = [];
     const storage = options.storage || new Map();
     const state = { google: 'preserve me' };
     const document = {
@@ -37,10 +38,21 @@ export function run(href, options = {}) {
         addEventListener: document.addEventListener,
         location, document,
         history: {
-            state,
+            state, length: 1,
             replaceState(value, unused, url) {
+                if (this !== window.history) throw new TypeError('Illegal invocation');
+                if (options.historyError) throw options.historyError;
                 historyChanges.push({ state: value, url });
-                location.href = new URL(url, location.href).href;
+                if (url !== undefined && url !== null) location.href = new URL(url, location.href).href;
+                this.state = value;
+            },
+            pushState(value, unused, url) {
+                if (this !== window.history) throw new TypeError('Illegal invocation');
+                if (options.historyError) throw options.historyError;
+                historyPushes.push({ state: value, url });
+                if (url !== undefined && url !== null) location.href = new URL(url, location.href).href;
+                this.state = value;
+                this.length++;
             },
         },
         sessionStorage: {
@@ -48,6 +60,10 @@ export function run(href, options = {}) {
             setItem(key, value) { if (options.storageDenied) throw Error('denied'); storage.set(key, value); },
         },
     };
+    const nativeHistory = { pushState: window.history.pushState, replaceState: window.history.replaceState };
+    if (options.historyReadOnly) for (const name of ['pushState', 'replaceState']) {
+        Object.defineProperty(window.history, name, { writable: false });
+    }
     window.top = options.frame ? {} : window;
     window.self = window;
     const context = vm.createContext({
@@ -57,7 +73,7 @@ export function run(href, options = {}) {
     });
     vm.runInContext(source, context, { filename: artifact, timeout: 1000 });
     return {
-        window, document, listeners, replacements, historyChanges, storage, state,
+        window, document, listeners, replacements, historyChanges, historyPushes, nativeHistory, storage, state,
         dispatch(type, event = {}) {
             event.eventPhase = 1;
             for (const fn of listeners.get(type) || []) fn(event);
@@ -482,6 +498,61 @@ test('homepage lifecycle cleanup respects opt-out and prerendering', () => {
     preview.document.prerendering = false;
     preview.dispatch('prerenderingchange');
     assert.equal(preview.window.location.href, 'https://www.google.com/');
+});
+
+test('homepage parameters written by History methods are removed without extra entries', () => {
+    for (const method of ['pushState', 'replaceState']) for (const initial of [
+        'https://www.google.com/', 'https://www.google.com/search?q=before',
+    ]) {
+        const p = run(initial);
+        const state = { selectedAccount: 1, retained: ['opaque', 17] };
+        const result = p.window.history[method](state, '', '/webhp?authuser=1&client=safari&unknown=x#home');
+        assert.equal(result, undefined);
+        assert.equal(p.window.location.href, 'https://www.google.com/');
+        assert.equal(p.window.history.state, state);
+        assert.equal(p.window.history.length, method === 'pushState' ? 2 : 1);
+        assert.equal(p.historyChanges.length, method === 'pushState' ? 1 : 2);
+        assert.equal(p.historyPushes.length, method === 'pushState' ? 1 : 0);
+        assert.deepEqual(p.replacements, []);
+    }
+});
+test('History write cleanup leaves searches and other Google services untouched', () => {
+    const p = run('https://www.google.com/');
+    for (const path of [
+        '/search?q=C%2B%2B&authuser=1&client=safari#results',
+        '/?q=word&authuser=1', '/webhp?q=word&authuser=1',
+        '/maps?authuser=1', '/sorry?continue=home',
+    ]) {
+        p.window.history.replaceState({ retained: path }, '', path);
+        assert.equal(p.window.location.href, 'https://www.google.com' + path);
+    }
+    assert.equal(p.historyChanges.length, 5);
+    assert.deepEqual(p.replacements, []);
+});
+test('History cleanup preserves original exceptions and receiver checks', () => {
+    const error = new Error('native write denied');
+    const p = run('https://www.google.com/', { historyError: error });
+    for (const method of ['pushState', 'replaceState']) {
+        assert.throws(() => p.window.history[method]({}, '', '/?authuser=1'), e => e === error);
+        assert.throws(() => p.window.history[method].call({}, {}, '', '/?authuser=1'), /Illegal invocation/);
+    }
+    assert.equal(p.historyChanges.length + p.historyPushes.length, 0);
+    assert.equal(p.window.location.href, 'https://www.google.com/');
+});
+test('History method wrapping respects opt-out, duplicate injection and read-only methods', () => {
+    for (const options of [{ settings: { cleanAddressBar: false } }, { historyReadOnly: true }]) {
+        const p = run('https://www.google.com/', options);
+        for (const method of ['pushState', 'replaceState']) assert.equal(p.window.history[method], p.nativeHistory[method]);
+        p.window.history.replaceState({}, '', '/?authuser=1');
+        assert.equal(p.window.location.href, 'https://www.google.com/?authuser=1');
+    }
+    const p = run('https://www.google.com/');
+    const once = p.window.history.replaceState;
+    p.rerun();
+    assert.equal(p.window.history.replaceState, once);
+    p.window.history.replaceState({}, '', '/?authuser=1');
+    assert.equal(p.historyChanges.length, 2);
+    assert.equal(p.window.location.href, 'https://www.google.com/');
 });
 
 test('fragment-only homepage links retain native in-page behavior instead of becoming reloads', () => {

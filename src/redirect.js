@@ -259,7 +259,8 @@
     }
 
     // Same-origin homepage cleanup is safe even for restored history entries.
-    // Never reload, navigate across origins, poll, or replace native History APIs.
+    // Capture before wrapping: our own cleanup must not re-enter the page-write hook.
+    const nativeReplaceState = window.history.replaceState;
     function cleanHomepageAddress() {
         if (!SETTINGS.cleanAddressBar || document.prerendering) return;
         const source = eligible(window.location.href);
@@ -267,8 +268,21 @@
             !isHomepage(source)) return;
         const target = destination(source);
         if (target.href === source.href) return;
-        try { window.history.replaceState(window.history.state, '', target.href); }
+        try { nativeReplaceState.call(window.history, window.history.state, '', target.href); }
         catch { /* No fallback reload if History API access is restricted. */ }
+    }
+    if (SETTINGS.cleanAddressBar) for (const name of ['pushState', 'replaceState']) {
+        const original = window.history[name];
+        if (typeof original !== 'function') continue;
+        try {
+            window.history[name] = function (...args) {
+                // Preserve native receiver, return and exception semantics. Page writes
+                // do not emit popstate/hashchange; recheck only after a successful write.
+                const result = original.apply(this, args);
+                cleanHomepageAddress();
+                return result;
+            };
+        } catch { /* Read-only methods: keep the lifecycle cleanup, never force a reload. */ }
     }
     document.addEventListener('DOMContentLoaded', cleanHomepageAddress, { once: true });
     window.addEventListener('pageshow', cleanHomepageAddress);

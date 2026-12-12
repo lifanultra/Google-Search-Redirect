@@ -10,7 +10,8 @@ const regional = 'https://www.google.de';
 const state = { google: { retained: true }, index: 17 };
 
 // One init script guarantees probe/state setup precedes the unmodified runtime.
-// Native window/location/history are never replaced, wrapped or mocked.
+// The fixture never replaces or mocks native window/location/History APIs.
+// The runtime may thinly wrap History methods; saved native references provide baselines.
 async function harness(page, { body = '', script = '', seedState = false } = {}) {
     const requests = [];
     await page.route('**/*', async route => {
@@ -30,6 +31,7 @@ async function harness(page, { body = '', script = '', seedState = false } = {})
     await page.addInitScript({ content: `
         window.__navigationProbe = {
             id: crypto.randomUUID(), readyState: document.readyState, historyLength: history.length,
+            nativeHistory: { pushState: history.pushState, replaceState: history.replaceState },
             hashes: [], clicks: []
         };
         ${seedState ? `history.replaceState(${JSON.stringify(state)}, '', location.href);` : ''}
@@ -71,6 +73,166 @@ test('same-origin cleanup retains real history.state without a reload', async ({
         .toEqual({ id: before.id, length: before.length, state });
     expect(requests).toEqual([{ url: input.split('#')[0], method: 'GET', body: null }]);
 });
+
+// Calls originate in the already-loaded page, not init scripts or synthetic events.
+// Snapshot before yielding so lifecycle events cannot hide a missed History write.
+async function authorHistoryWrite(page, method, url, nextState) {
+    return page.evaluate(async ({ method, url, nextState }) => {
+        const originalDocument = document;
+        const snapshot = () => ({
+            href: location.href, state: history.state, length: history.length,
+            id: window.__navigationProbe.id, sameDocument: document === originalDocument,
+        });
+        const events = [];
+        const onEvent = event => events.push(event.type);
+        window.addEventListener('popstate', onEvent);
+        window.addEventListener('hashchange', onEvent);
+        const before = snapshot();
+        const result = history[method](nextState, '', url);
+        const immediate = snapshot();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const settled = snapshot();
+        window.removeEventListener('popstate', onEvent);
+        window.removeEventListener('hashchange', onEvent);
+        return { before, immediate, settled, returnedUndefined: result === undefined, events };
+    }, { method, url, nextState });
+}
+
+function expectHistoryWrite(observation, method, href, nextState) {
+    const expected = {
+        href, state: nextState,
+        length: observation.before.length + (method === 'pushState' ? 1 : 0),
+        id: observation.before.id, sameDocument: true,
+    };
+    expect(observation.returnedUndefined).toBe(true);
+    expect(observation.immediate).toEqual(expected);
+    expect(observation.settled).toEqual(expected);
+    expect(observation.events).toEqual([]);
+}
+
+test('initial canonical homepage address loses account, locale, all parameters and hash without reload', async ({ page }) => {
+    const requests = await harness(page, { seedState: true });
+    const input = `${origin}/?authuser=1&client=safari&hl=zh-CN&unknown=keep-no#account`;
+    await page.goto(input);
+    await expect(page).toHaveURL(`${origin}/`);
+    expect(await page.evaluate(() => ({ state: history.state, unchangedLength: history.length === window.__navigationProbe.historyLength })))
+        .toEqual({ state, unchangedLength: true });
+    expect(requests).toEqual([{ url: input.split('#')[0], method: 'GET', body: null }]);
+});
+
+for (const method of ['pushState', 'replaceState']) {
+    for (const path of ['/', '/webhp', '/webhp/']) {
+        test(`post-load ${method} cleans canonical homepage ${path} synchronously without navigation`, async ({ page }) => {
+            const allRequests = [];
+            page.on('request', request => allRequests.push(request.url()));
+            const requests = await harness(page);
+            const start = `${origin}/`;
+            await page.goto(start);
+            expect(await page.evaluate(() => document.readyState)).toBe('complete');
+            const blankQuery = path === '/' ? '' : '&q=&q=%20';
+            const input = `${path}?authuser=1&client=safari&hl=zh-CN${blankQuery}&unknown=remove#account`;
+            const nextState = { google: { retained: true }, method, path, index: 23 };
+            const observation = await authorHistoryWrite(page, method, input, nextState);
+            expectHistoryWrite(observation, method, `${origin}/`, nextState);
+            expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+            expect(allRequests).toEqual([start]);
+        });
+    }
+}
+
+for (const method of ['pushState', 'replaceState']) {
+    test(`post-load ${method} leaves search, root query searches and maps URLs byte-for-byte intact`, async ({ page }) => {
+        const allRequests = [];
+        page.on('request', request => allRequests.push(request.url()));
+        const requests = await harness(page);
+        const start = `${origin}/search?q=scope`;
+        await page.goto(start);
+        const paths = [
+            '/search?q=C%2B%2B&q=a+b&authuser=1&client=safari&utm_source=page&x=%2f#results',
+            '/?q=term&authuser=1&client=safari#results',
+            '/?q=&q=%20&q=term&authuser=1&client=safari#results',
+            '/webhp?q=term&authuser=1&client=safari#results',
+            '/maps?authuser=1&client=safari&unknown=%2f#map',
+        ];
+        for (const [index, path] of paths.entries()) {
+            const nextState = { method, index, nested: { intact: true } };
+            expectHistoryWrite(await authorHistoryWrite(page, method, path, nextState), method, origin + path, nextState);
+        }
+        expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+        expect(allRequests).toEqual([start]);
+    });
+
+    // Each origin gets Playwright's fresh page/context. These cases test History
+    // scope, not a cross-site navigation out of a rewritten regional homepage.
+    for (const site of [regional, 'https://google.com']) {
+        test(`post-load ${method} does not clean homepage writes outside canonical HTTPS www.google.com (${site})`, async ({ page }) => {
+            const allRequests = [];
+            page.on('request', request => allRequests.push(request.url()));
+            const requests = await harness(page);
+            const start = `${site}/maps`;
+            await page.goto(start);
+            const path = '/?authuser=1&client=safari&unknown=%2f#account';
+            const nextState = { method, site };
+            expectHistoryWrite(await authorHistoryWrite(page, method, path, nextState), method, site + path, nextState);
+            expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+            expect(allRequests).toEqual([start]);
+        });
+    }
+
+    test(`post-load ${method} retains native receiver, argument and throw semantics without cleanup on failure`, async ({ page }) => {
+        const allRequests = [];
+        page.on('request', request => allRequests.push(request.url()));
+        const requests = await harness(page, { seedState: true });
+        const start = `${origin}/search?q=throws`;
+        await page.goto(start);
+        const observation = await page.evaluate(method => {
+            const originalDocument = document;
+            // Seed a dirty homepage with the real pre-runtime method. A wrapper
+            // that incorrectly cleans in finally/on failure must not hide here.
+            window.__navigationProbe.nativeHistory.replaceState.call(
+                history, history.state, '', '/?authuser=1&client=safari#untouched-on-failure',
+            );
+            const snapshot = () => ({ href: location.href, length: history.length, state: history.state });
+            const before = snapshot();
+            const native = window.__navigationProbe.nativeHistory[method];
+            const active = history[method];
+            const failure = invoke => {
+                try { invoke(); return { threw: false }; }
+                catch (error) {
+                    return { threw: true, name: error.name, domException: error instanceof DOMException, typeError: error instanceof TypeError };
+                }
+            };
+            const cases = [
+                ['receiver', fn => fn.call({}, { retained: true }, '', '/?authuser=1&client=safari')],
+                ['missing arguments', fn => fn.call(history, { retained: true })],
+                ['cross origin', fn => fn.call(history, { retained: true }, '', 'https://example.org/?authuser=1')],
+                ['uncloneable state', fn => fn.call(history, { callback() {} }, '', '/?authuser=1&client=safari')],
+            ];
+            const results = cases.map(([label, invoke]) => ({
+                label, native: failure(() => invoke(native)), actual: failure(() => invoke(active)), after: snapshot(),
+            }));
+            // A user-supplied URL coercion error must propagate as the same object.
+            const sentinel = new Error('author URL conversion failed');
+            let sameError = false;
+            try { active.call(history, {}, '', { toString() { throw sentinel; } }); }
+            catch (error) { sameError = error === sentinel; }
+            return { before, results, sameError, after: snapshot(), sameDocument: document === originalDocument };
+        }, method);
+        const names = ['TypeError', 'TypeError', 'SecurityError', 'DataCloneError'];
+        for (const [index, result] of observation.results.entries()) {
+            expect(result.native.threw, result.label).toBe(true);
+            expect(result.native.name, result.label).toBe(names[index]);
+            expect(result.actual, result.label).toEqual(result.native);
+            expect(result.after, result.label).toEqual(observation.before);
+        }
+        expect(observation.before.state).toEqual(state);
+        expect(observation.sameError).toBe(true);
+        expect(observation.after).toEqual(observation.before);
+        expect(observation.sameDocument).toBe(true);
+        expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+        expect(allRequests).toEqual([start]);
+    });
+}
 
 test('regional document replaces once with the main site, not an extra history entry', async ({ page }) => {
     const requests = await harness(page);
