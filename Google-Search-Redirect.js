@@ -2,7 +2,7 @@
 // @name         Google Search Redirect
 // @name:zh-CN   Google 搜索域名重定向
 // @namespace    https://github.com/lifanultra
-// @version      2026.12.12.1317
+// @version      2026.12.12.1337
 // @description  Direct Google search navigation with safe optional parameter cleanup and no cleanup reloads.
 // @description:zh-CN Google 搜索域名直达、可选参数清理；清理地址不刷新，保留搜索功能。
 // @author       LIFANULTRA
@@ -655,15 +655,18 @@
     // Same-origin homepage cleanup is safe even for restored history entries.
     // Capture before wrapping: our own cleanup must not re-enter the page-write hook.
     const nativeReplaceState = window.history.replaceState;
+    let cleaningHomepageAddress = false;
     function cleanHomepageAddress() {
-        if (!SETTINGS.cleanAddressBar || document.prerendering) return;
+        if (cleaningHomepageAddress || !SETTINGS.cleanAddressBar || document.prerendering) return;
         const source = eligible(window.location.href);
         if (!source || source.protocol !== 'https:' || source.hostname !== TARGET ||
             !isHomepage(source)) return;
         const target = destination(source);
         if (target.href === source.href) return;
+        cleaningHomepageAddress = true;
         try { nativeReplaceState.call(window.history, window.history.state, '', target.href); }
         catch { /* No fallback reload if History API access is restricted. */ }
+        finally { cleaningHomepageAddress = false; }
     }
     if (SETTINGS.cleanAddressBar) for (const name of ['pushState', 'replaceState']) {
         const original = window.history[name];
@@ -677,6 +680,17 @@
                 return result;
             };
         } catch { /* Read-only methods: keep the lifecycle cleanup, never force a reload. */ }
+    }
+    // Native entry changes also observe cached/prototype History calls and later
+    // method replacement. The cleanup's own replace emits again, but the clean URL
+    // is an immediate no-op. Older engines retain the wrappers and lifecycle hooks.
+    if (SETTINGS.cleanAddressBar) {
+        try {
+            const navigation = window.navigation;
+            if (navigation && typeof navigation.addEventListener === 'function') {
+                navigation.addEventListener('currententrychange', cleanHomepageAddress);
+            }
+        } catch { /* Optional API; keep the existing cleanup paths available. */ }
     }
     document.addEventListener('DOMContentLoaded', cleanHomepageAddress, { once: true });
     window.addEventListener('pageshow', cleanHomepageAddress);

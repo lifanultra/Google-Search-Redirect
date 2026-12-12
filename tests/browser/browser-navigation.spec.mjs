@@ -12,7 +12,7 @@ const state = { google: { retained: true }, index: 17 };
 // One init script guarantees probe/state setup precedes the unmodified runtime.
 // The fixture never replaces or mocks native window/location/History APIs.
 // The runtime may thinly wrap History methods; saved native references provide baselines.
-async function harness(page, { body = '', script = '', seedState = false } = {}) {
+async function harness(page, { body = '', script = '', seedState = false, observeNavigation = false } = {}) {
     const requests = [];
     await page.route('**/*', async route => {
         const request = route.request();
@@ -32,9 +32,22 @@ async function harness(page, { body = '', script = '', seedState = false } = {})
         window.__navigationProbe = {
             id: crypto.randomUUID(), readyState: document.readyState, historyLength: history.length,
             nativeHistory: { pushState: history.pushState, replaceState: history.replaceState },
-            hashes: [], clicks: []
+            hashes: [], clicks: [], entryChanges: []
         };
         ${seedState ? `history.replaceState(${JSON.stringify(state)}, '', location.href);` : ''}
+        ${observeNavigation ? `
+            // Observe before the runtime listener: a native bypass must really
+            // expose the dirty address, followed by the runtime's native cleanup.
+            if (window.navigation?.addEventListener) {
+                window.navigation.addEventListener('currententrychange', event => {
+                    window.__navigationProbe.entryChanges.push({
+                        type: event.type, trusted: event.isTrusted, navigationType: event.navigationType,
+                        href: location.href, state: history.state, length: history.length,
+                        readyState: document.readyState
+                    });
+                });
+            }
+        ` : ''}
         window.addEventListener('hashchange', event => {
             window.__navigationProbe.hashes.push(event.newURL);
         });
@@ -108,6 +121,124 @@ function expectHistoryWrite(observation, method, href, nextState) {
     expect(observation.immediate).toEqual(expected);
     expect(observation.settled).toEqual(expected);
     expect(observation.events).toEqual([]);
+}
+
+// These calls bypass the installed instance wrapper. A pre-runtime observer
+// proves the native write reintroduces authuser before currententrychange cleanup.
+async function nativeHistoryWrite(page, method, source, url, nextState) {
+    return page.evaluate(async ({ method, source, url, nextState }) => {
+        const probe = window.__navigationProbe;
+        const native = probe.nativeHistory[method];
+        const originalDocument = document;
+        const snapshot = () => ({
+            href: location.href, state: history.state, length: history.length,
+            id: probe.id, sameDocument: document === originalDocument,
+        });
+        const wrapperInstalled = history[method] !== native;
+        const prototypeIsNative = History.prototype[method] === native;
+        const originalInstanceMethod = history[method];
+        let instanceCalls = 0;
+        if (source === 'prototype after instance overwrite') {
+            history[method] = function (...args) {
+                instanceCalls++;
+                return native.apply(this, args);
+            };
+        }
+        const events = [];
+        const lifecycle = ['DOMContentLoaded', 'load', 'pageshow', 'popstate', 'hashchange'];
+        const onEvent = event => events.push(event.type);
+        for (const name of lifecycle) window.addEventListener(name, onEvent, true);
+        probe.entryChanges.length = 0;
+        const before = snapshot();
+        const invoke = source === 'cached native' ? native : History.prototype[method];
+        const result = invoke.call(history, nextState, '', url);
+        const immediate = snapshot();
+        const immediateEntries = probe.entryChanges.slice();
+        // Yield only to verify stability, never to make the cleanup assertion pass.
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const settled = snapshot();
+        const settledEntries = probe.entryChanges.slice();
+        for (const name of lifecycle) window.removeEventListener(name, onEvent, true);
+        if (source === 'prototype after instance overwrite') history[method] = originalInstanceMethod;
+        return {
+            before, immediate, settled, returnedUndefined: result === undefined, events,
+            wrapperInstalled, prototypeIsNative, instanceCalls, immediateEntries, settledEntries,
+        };
+    }, { method, source, url, nextState });
+}
+
+async function expectNavigationSupport(page) {
+    // Playwright 1.65.2 WebKit must implement this feature: missing support is a
+    // failure, not a skip or a silent fallback to wrappers/lifecycle listeners.
+    expect(await page.evaluate(() => ({
+        listener: typeof window.navigation?.addEventListener,
+        currentEntryChange: !!window.navigation && 'oncurrententrychange' in window.navigation,
+        readyState: document.readyState,
+    }))).toEqual({ listener: 'function', currentEntryChange: true, readyState: 'complete' });
+}
+
+function expectNativeEntryChanges(observation, method, dirty, clean, nextState) {
+    expect(observation.wrapperInstalled).toBe(true);
+    expect(observation.prototypeIsNative).toBe(true);
+    expect(observation.instanceCalls).toBe(0);
+    const entry = (href, navigationType) => ({
+        type: 'currententrychange', trusted: true, navigationType, href, state: nextState,
+        length: observation.before.length + (method === 'pushState' ? 1 : 0),
+        readyState: 'complete',
+    });
+    const expected = [entry(dirty, method === 'pushState' ? 'push' : 'replace')];
+    if (clean !== dirty) expected.push(entry(clean, 'replace'));
+    // The first real event sees the dirty native write. Only an executing runtime
+    // listener can produce the second, clean native replace event before return.
+    expect(observation.immediateEntries).toEqual(expected);
+    expect(observation.settledEntries).toEqual(expected);
+    expectHistoryWrite(observation, method, clean, nextState);
+}
+
+for (const method of ['pushState', 'replaceState']) {
+    for (const source of ['cached native', 'prototype', 'prototype after instance overwrite']) {
+        test(`real currententrychange cleans post-load ${source} ${method} homepage writes`, async ({ page }) => {
+            const allRequests = [];
+            page.on('request', request => allRequests.push(request.url()));
+            const requests = await harness(page, { observeNavigation: true });
+            const start = `${origin}/`;
+            await page.goto(start);
+            await expectNavigationSupport(page);
+            for (const path of ['/', '/webhp', '/webhp/']) {
+                const input = `${path}?authuser=1&authuser=2&client=safari&hl=zh-CN&q=&q=%20&unknown=%2f#account`;
+                const nextState = { source, method, path, nested: { retained: true }, index: 31 };
+                const observation = await nativeHistoryWrite(page, method, source, input, nextState);
+                expectNativeEntryChanges(observation, method, origin + input, `${origin}/`, nextState);
+            }
+            expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+            expect(allRequests).toEqual([start]);
+        });
+
+        test(`real currententrychange preserves post-load ${source} ${method} search and service writes`, async ({ page }) => {
+            const allRequests = [];
+            page.on('request', request => allRequests.push(request.url()));
+            const requests = await harness(page, { observeNavigation: true });
+            const start = `${origin}/search?q=scope`;
+            await page.goto(start);
+            await expectNavigationSupport(page);
+            const paths = [
+                '/search?q=C%2B%2B&q=a+b&authuser=1&client=safari&utm_source=page&x=%2f#results',
+                '/?q=term&authuser=1&client=safari#results',
+                '/?q=&q=%20&q=term&authuser=1&client=safari#results',
+                '/webhp?q=term&authuser=1&client=safari#results',
+                '/webhp/?q=term&authuser=1&client=safari#results',
+                '/maps?authuser=1&client=safari&unknown=%2f#map',
+                '/services?authuser=1&client=safari&unknown=%2f#service',
+            ];
+            for (const [index, path] of paths.entries()) {
+                const nextState = { source, method, index, nested: { retained: true } };
+                const observation = await nativeHistoryWrite(page, method, source, path, nextState);
+                expectNativeEntryChanges(observation, method, origin + path, origin + path, nextState);
+            }
+            expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+            expect(allRequests).toEqual([start]);
+        });
+    }
 }
 
 test('initial canonical homepage address loses account, locale, all parameters and hash without reload', async ({ page }) => {
@@ -187,13 +318,17 @@ for (const method of ['pushState', 'replaceState']) {
         await page.goto(start);
         const observation = await page.evaluate(method => {
             const originalDocument = document;
-            // Seed a dirty homepage with the real pre-runtime method. A wrapper
-            // that incorrectly cleans in finally/on failure must not hide here.
+            // Exercise a real cached write first; the native entry observer may
+            // already clean it. Failed calls below must change neither this baseline
+            // nor emit another entry change, regardless of the observation path.
             window.__navigationProbe.nativeHistory.replaceState.call(
                 history, history.state, '', '/?authuser=1&client=safari#untouched-on-failure',
             );
             const snapshot = () => ({ href: location.href, length: history.length, state: history.state });
             const before = snapshot();
+            const entryEvents = [];
+            const onEntry = event => entryEvents.push(event.navigationType);
+            navigation.addEventListener('currententrychange', onEntry);
             const native = window.__navigationProbe.nativeHistory[method];
             const active = history[method];
             const failure = invoke => {
@@ -216,7 +351,8 @@ for (const method of ['pushState', 'replaceState']) {
             let sameError = false;
             try { active.call(history, {}, '', { toString() { throw sentinel; } }); }
             catch (error) { sameError = error === sentinel; }
-            return { before, results, sameError, after: snapshot(), sameDocument: document === originalDocument };
+            navigation.removeEventListener('currententrychange', onEntry);
+            return { before, results, sameError, entryEvents, after: snapshot(), sameDocument: document === originalDocument };
         }, method);
         const names = ['TypeError', 'TypeError', 'SecurityError', 'DataCloneError'];
         for (const [index, result] of observation.results.entries()) {
@@ -227,6 +363,7 @@ for (const method of ['pushState', 'replaceState']) {
         }
         expect(observation.before.state).toEqual(state);
         expect(observation.sameError).toBe(true);
+        expect(observation.entryEvents).toEqual([]);
         expect(observation.after).toEqual(observation.before);
         expect(observation.sameDocument).toBe(true);
         expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);

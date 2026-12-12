@@ -34,9 +34,11 @@ or replaced by the fixture. The runtime itself now thinly wraps native `pushStat
 arguments, and only a successful canonical HTTPS `www.google.com` homepage write is
 cleaned with the captured native `replaceState` (no recursive wrapper call). This is
 not a mock History implementation. Before installing the runtime, the fixture saves
-native method references for exception comparisons and seeding the dirty homepage
-used by failure-path assertions; a real `history.replaceState` seeds state-preservation
-cases. Post-load author writes are made by `page.evaluate`
+native method references for exception comparisons and deliberate wrapper bypass;
+a real `history.replaceState` seeds state-preservation cases. Native entry observation
+can immediately clean a cached write too, so failure tests compare against the settled
+baseline and require failed calls to emit no additional entry-change event.
+Post-load author writes are made by `page.evaluate`
 after `page.goto` has loaded, without dispatching synthetic lifecycle or History events.
 These tests exercise source behavior, not userscript metadata/manager injection policies.
 
@@ -57,6 +59,13 @@ The regression set checks:
   later duplicate `q`), maps/service URLs, and homepage writes on regional or
   bare-apex Google origins byte-for-byte intact. This checks the post-write wrapper's
   scope, not the separate initial-document or link-cleaning rules.
+- Cached-native, prototype and prototype-after-instance-overwrite calls exercise
+  real `navigation.currententrychange`, not just wrapper execution. The pre-runtime
+  observer sees the trusted dirty write event and one trusted clean replacement;
+  both occur before the author call returns, with no synthetic lifecycle events,
+  extra documents or requests. Search and service writes produce only their original
+  event and retain their URLs. Navigation support is required by this WebKit suite,
+  not skipped when absent. These tests do not prove cross-world wBlock behavior.
 - Wrong receivers, missing arguments, cross-origin URLs and uncloneable state throw
   the same native error types as saved, unmocked methods. A URL coercion error keeps
   object identity. Failed calls do not change the URL, state, history length or document,
@@ -95,5 +104,7 @@ node node_modules/@playwright/test/cli.js test tests/browser --browser=webkit --
 
 Actual Playwright execution must be confirmed by a supported host or the PR CI job.
 These tests do not assert BFCache hits/persistence, Google server behavior, DNS/TLS or
-network latency. Desktop Playwright WebKit is not iOS Safari, wBlock, or a guarantee of
+network latency. Classic History state contents are tested, but independent Navigation
+API state, entry object identity and old-engine fallback are not browser-verified here.
+Cleanup itself emits an additional native entry-change event. Desktop Playwright WebKit is not iOS Safari, wBlock, or a guarantee of
 userscript document-start timing in those environments; device verification is separate.
