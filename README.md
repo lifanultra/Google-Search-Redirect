@@ -34,7 +34,9 @@ Edit `SETTINGS` near the top of the installed script:
 
 Updates may overwrite local settings. Parameter cleanup does not guarantee faster searches. Removing `authuser` from the homepage removes that URL's explicit account selection; it does not sign out or change cookies. Search results retain account and other functional parameters.
 
-With `cleanAddressBar` enabled, eligible documents install thin wrappers around `history.pushState` / `replaceState`: the original method runs first, then only a plain canonical homepage is cleaned, without polling, reloading, or adding another history entry. Observing page calls requires page-world injection. Cached originals, later replacement of the wrappers, read-only methods, and documents initially rejected by the path gate can bypass subsequent same-document cleanup. Disabling the setting leaves these methods unwrapped.
+With `cleanAddressBar` enabled, eligible documents retain thin `history.pushState` / `replaceState` wrappers and also observe native `navigation.currententrychange` where supported. Only plain canonical homepages are cleaned, without polling, reloading, or adding another history entry. Native events observe cached originals, prototype calls and same-document writes after wrapper replacement. Safari/iOS supports this API from 26.2; older engines retain the wrappers and lifecycle hooks. Disabling the setting installs neither wrappers nor the native listener.
+
+Native observation is not proof of cross-world wBlock compatibility. Without that API, cached originals, replaced wrappers and isolated execution can still bypass observation; initially ineligible paths still exit. Cleanup preserves classic `history.state` contents, not complete transparency: its extra replacement emits a native entry-change event and can reset separate Navigation API state. Entry objects and state reference identity are not guaranteed.
 
 ## Releases
 

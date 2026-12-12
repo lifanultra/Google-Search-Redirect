@@ -17,6 +17,10 @@ export function run(href, options = {}) {
         source = source.replace(new RegExp(`${name}: (?:true|false)`), `${name}: ${value}`);
     }
     const listeners = new Map();
+    const navigationListeners = new Map();
+    function navigationChange(type) {
+        for (const fn of navigationListeners.get('currententrychange') || []) fn({ navigationType: type });
+    }
     const replacements = [];
     const historyChanges = [];
     const historyPushes = [];
@@ -45,6 +49,7 @@ export function run(href, options = {}) {
                 historyChanges.push({ state: value, url });
                 if (url !== undefined && url !== null) location.href = new URL(url, location.href).href;
                 this.state = value;
+                navigationChange('replace');
             },
             pushState(value, unused, url) {
                 if (this !== window.history) throw new TypeError('Illegal invocation');
@@ -53,11 +58,19 @@ export function run(href, options = {}) {
                 if (url !== undefined && url !== null) location.href = new URL(url, location.href).href;
                 this.state = value;
                 this.length++;
+                navigationChange('push');
             },
         },
         sessionStorage: {
             getItem(key) { if (options.storageDenied) throw Error('denied'); return storage.get(key) || null; },
             setItem(key, value) { if (options.storageDenied) throw Error('denied'); storage.set(key, value); },
+        },
+    };
+    if (options.navigationAPI) window.navigation = {
+        addEventListener(type, fn) {
+            const list = navigationListeners.get(type) || [];
+            list.push(fn);
+            navigationListeners.set(type, list);
         },
     };
     const nativeHistory = { pushState: window.history.pushState, replaceState: window.history.replaceState };
@@ -73,7 +86,7 @@ export function run(href, options = {}) {
     });
     vm.runInContext(source, context, { filename: artifact, timeout: 1000 });
     return {
-        window, document, listeners, replacements, historyChanges, historyPushes, nativeHistory, storage, state,
+        window, document, listeners, navigationListeners, replacements, historyChanges, historyPushes, nativeHistory, storage, state,
         dispatch(type, event = {}) {
             event.eventPhase = 1;
             for (const fn of listeners.get(type) || []) fn(event);
@@ -553,6 +566,43 @@ test('History method wrapping respects opt-out, duplicate injection and read-onl
     p.window.history.replaceState({}, '', '/?authuser=1');
     assert.equal(p.historyChanges.length, 2);
     assert.equal(p.window.location.href, 'https://www.google.com/');
+});
+
+test('native navigation events clean cached History writes without recursive history entries', () => {
+    for (const method of ['pushState', 'replaceState']) {
+        const p = run('https://www.google.com/', { navigationAPI: true });
+        const state = { account: 1, retained: true };
+        p.nativeHistory[method].call(p.window.history, state, '', '/?client=safari&authuser=1#home');
+        assert.equal(p.window.location.href, 'https://www.google.com/');
+        assert.equal(p.window.history.state, state);
+        assert.equal(p.window.history.length, method === 'pushState' ? 2 : 1);
+        assert.equal(p.historyChanges.length, method === 'pushState' ? 1 : 2);
+        assert.deepEqual(p.replacements, []);
+        assert.equal(p.navigationListeners.get('currententrychange').length, 1);
+        p.rerun();
+        assert.equal(p.navigationListeners.get('currententrychange').length, 1);
+    }
+});
+test('native navigation cleanup survives overwritten or read-only History methods', () => {
+    for (const historyReadOnly of [false, true]) {
+        const p = run('https://www.google.com/', { navigationAPI: true, historyReadOnly });
+        if (!historyReadOnly) p.window.history.replaceState = p.nativeHistory.replaceState;
+        p.window.history.replaceState({ fresh: true }, '', '/webhp?authuser=2&client=safari');
+        assert.equal(p.window.location.href, 'https://www.google.com/');
+        assert.equal(p.historyChanges.length, 2);
+    }
+});
+test('native navigation observer respects opt-out and leaves query searches and services intact', () => {
+    const off = run('https://www.google.com/', { navigationAPI: true, settings: { cleanAddressBar: false } });
+    assert.equal(off.navigationListeners.size, 0);
+    off.nativeHistory.replaceState.call(off.window.history, {}, '', '/?authuser=1');
+    assert.equal(off.window.location.href, 'https://www.google.com/?authuser=1');
+    const p = run('https://www.google.com/', { navigationAPI: true });
+    for (const path of ['/search?q=x&authuser=1', '/?q=x&authuser=1', '/maps?authuser=1']) {
+        p.nativeHistory.replaceState.call(p.window.history, { path }, '', path);
+        assert.equal(p.window.location.href, 'https://www.google.com' + path);
+    }
+    assert.equal(p.historyChanges.length, 3);
 });
 
 test('fragment-only homepage links retain native in-page behavior instead of becoming reloads', () => {
