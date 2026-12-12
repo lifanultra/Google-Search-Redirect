@@ -40,9 +40,11 @@ async function harness(page, { body = '', script = '', seedState = false, observ
             // expose the dirty address, followed by the runtime's native cleanup.
             if (window.navigation?.addEventListener) {
                 window.navigation.addEventListener('currententrychange', event => {
+                    // Dispatch-time history.length can precede WebKit's back/forward
+                    // list update. Assert committed length after the native call returns.
                     window.__navigationProbe.entryChanges.push({
                         type: event.type, trusted: event.isTrusted, navigationType: event.navigationType,
-                        href: location.href, state: history.state, length: history.length,
+                        href: location.href, state: history.state,
                         readyState: document.readyState
                     });
                 });
@@ -183,7 +185,6 @@ function expectNativeEntryChanges(observation, method, dirty, clean, nextState) 
     expect(observation.instanceCalls).toBe(0);
     const entry = (href, navigationType) => ({
         type: 'currententrychange', trusted: true, navigationType, href, state: nextState,
-        length: observation.before.length + (method === 'pushState' ? 1 : 0),
         readyState: 'complete',
     });
     const expected = [entry(dirty, method === 'pushState' ? 'push' : 'replace')];
