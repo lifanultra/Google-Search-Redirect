@@ -162,22 +162,22 @@ for (const method of ['pushState', 'replaceState']) {
         expect(allRequests).toEqual([start]);
     });
 
-    test(`post-load ${method} does not clean homepage writes outside canonical HTTPS www.google.com`, async ({ page }) => {
-        const allRequests = [];
-        page.on('request', request => allRequests.push(request.url()));
-        const requests = await harness(page);
-        const starts = [];
-        for (const site of [regional, 'https://google.com']) {
+    // Each origin gets Playwright's fresh page/context. These cases test History
+    // scope, not a cross-site navigation out of a rewritten regional homepage.
+    for (const site of [regional, 'https://google.com']) {
+        test(`post-load ${method} does not clean homepage writes outside canonical HTTPS www.google.com (${site})`, async ({ page }) => {
+            const allRequests = [];
+            page.on('request', request => allRequests.push(request.url()));
+            const requests = await harness(page);
             const start = `${site}/maps`;
-            starts.push(start);
             await page.goto(start);
             const path = '/?authuser=1&client=safari&unknown=%2f#account';
             const nextState = { method, site };
             expectHistoryWrite(await authorHistoryWrite(page, method, path, nextState), method, site + path, nextState);
-        }
-        expect(requests.map(request => request.url)).toEqual(starts);
-        expect(allRequests).toEqual(starts);
-    });
+            expect(requests).toEqual([{ url: start, method: 'GET', body: null }]);
+            expect(allRequests).toEqual([start]);
+        });
+    }
 
     test(`post-load ${method} retains native receiver, argument and throw semantics without cleanup on failure`, async ({ page }) => {
         const allRequests = [];
